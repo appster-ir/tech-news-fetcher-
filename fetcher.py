@@ -42,6 +42,44 @@ TELEGRAM_CHANNELS = [
 ]
 
 
+def get_active_gemini_model():
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    resp = requests.get(url, timeout=20)
+    resp.raise_for_status()
+    models = resp.json().get("models", [])
+
+    blocked_words = ("image", "tts", "audio", "embedding", "robotics", "computer-use", "deep-research", "veo", "lyria")
+    valid = []
+    for m in models:
+        name = m.get("name", "").replace("models/", "")
+        methods = m.get("supportedGenerationMethods", [])
+        if "generateContent" in methods and "gemini" in name:
+            if not any(w in name.lower() for w in blocked_words):
+                valid.append(name)
+
+    valid.sort(reverse=True)
+    print("Available Gemini models:", valid[:10])
+    if not valid:
+        raise RuntimeError("No active Gemini text model found for this API key.")
+
+    if "gemini-flash-latest" in valid:
+        return "gemini-flash-latest"
+
+    flash_stable = [n for n in valid if "flash" in n and "lite" not in n and "preview" not in n and "exp" not in n]
+    if flash_stable:
+        return flash_stable[0]
+
+    flash_any = [n for n in valid if "flash" in n and "lite" not in n]
+    if flash_any:
+        return flash_any[0]
+
+    flash_lite = [n for n in valid if "flash" in n]
+    if flash_lite:
+        return flash_lite[0]
+
+    return valid[0]
+
+
 def clean_html(raw_html):
     text = raw_html or ""
     if "<" not in text:
@@ -212,7 +250,7 @@ def get_existing_urls(urls):
     return existing
 
 
-def translate_with_gemini(item):
+def translate_with_gemini(item, model_name):
     extra_hint = ""
     if item["source_type"] == "youtube":
         extra_hint = f"در انتهای متن قبل از هشتگ‌ها، لینک ویدیوی یوتیوب را به شکل <a href=\"{item['source_url']}\">مشاهده ویدیو در یوتیوب</a> اضافه کن."
@@ -231,7 +269,7 @@ def translate_with_gemini(item):
 متن/خلاصه اصلی: {item['summary'][:1800]}
 """
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
     resp = requests.post(
         url,
         json={
@@ -240,7 +278,9 @@ def translate_with_gemini(item):
         },
         timeout=30,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        print(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
+        resp.raise_for_status()
     data = resp.json()
     text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
     text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text)
@@ -278,6 +318,9 @@ def interleave_buckets(buckets):
 
 
 def main():
+    model_name = get_active_gemini_model()
+    print(f"Using Gemini model: {model_name}")
+
     buckets = []
 
     for f in RSS_FEEDS:
@@ -313,7 +356,7 @@ def main():
                     item["media_url"] = img
 
             print(f"Translating [{item['source_name']}]: {item['title'][:60]}...")
-            caption = translate_with_gemini(item)
+            caption = translate_with_gemini(item, model_name)
             res = send_draft_to_worker(item, caption)
             if res.get("ok") and not res.get("skipped"):
                 sent += 1
