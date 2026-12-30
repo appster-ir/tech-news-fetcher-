@@ -5,9 +5,9 @@ import feedparser
 import requests
 from bs4 import BeautifulSoup
 
-WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
-INGEST_SECRET = os.environ["INGEST_SECRET"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+WORKER_URL = os.environ["WORKER_URL"].strip().rstrip("/")
+INGEST_SECRET = os.environ["INGEST_SECRET"].strip()
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 # حداکثر تعداد پیش‌نویس در هر بار اجرا
 MAX_DRAFTS_PER_RUN = 4
@@ -43,7 +43,10 @@ TELEGRAM_CHANNELS = [
 
 
 def clean_html(raw_html):
-    return BeautifulSoup(raw_html or "", "html.parser").get_text(" ", strip=True)
+    text = raw_html or ""
+    if "<" not in text:
+        return text.strip()
+    return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
 
 
 def extract_rss_image(entry, article_url):
@@ -324,4 +327,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-  
