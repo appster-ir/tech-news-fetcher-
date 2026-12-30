@@ -16,16 +16,19 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
 }
 
-# 1. سایت‌های معتبر خبری (RSS)
+# 1. سایت‌های خبری + ترفند و آموزش (RSS)
 RSS_FEEDS = [
-    {"name": "The Decoder (AI)", "url": "https://the-decoder.com/feed/"},
-    {"name": "TechCrunch AI", "url": "https://techcrunch.com/category/artificial-intelligence/feed/"},
-    {"name": "GSMArena", "url": "https://www.gsmarena.com/rss-news-reviews.php3"},
-    {"name": "9to5Mac", "url": "https://9to5mac.com/feed/"},
-    {"name": "Android Authority", "url": "https://www.androidauthority.com/feed/"},
-    {"name": "Tom's Hardware", "url": "https://www.tomshardware.com/feeds/all"},
-    {"name": "VideoCardz", "url": "https://videocardz.com/rss-feed"},
-    {"name": "The Verge", "url": "https://www.theverge.com/rss/index.xml"},
+    {"name": "The Decoder (AI)", "category": "news", "url": "https://the-decoder.com/feed/"},
+    {"name": "How-To Geek (ترفند و آموزش)", "category": "tip", "url": "https://www.howtogeek.com/feed/"},
+    {"name": "GSMArena (موبایل)", "category": "news", "url": "https://www.gsmarena.com/rss-news-reviews.php3"},
+    {"name": "MakeUseOf (ترفند و آموزش)", "category": "tip", "url": "https://www.makeuseof.com/feed/"},
+    {"name": "TechCrunch AI", "category": "news", "url": "https://techcrunch.com/category/artificial-intelligence/feed/"},
+    {"name": "XDA Developers (آموزش و موبایل)", "category": "tip", "url": "https://www.xda-developers.com/feed/"},
+    {"name": "9to5Mac (اپل)", "category": "news", "url": "https://9to5mac.com/feed/"},
+    {"name": "Beebom (ترفند و تکنولوژی)", "category": "tip", "url": "https://beebom.com/feed/"},
+    {"name": "Android Authority", "category": "news", "url": "https://www.androidauthority.com/feed/"},
+    {"name": "Tom's Hardware", "category": "news", "url": "https://www.tomshardware.com/feeds/all"},
+    {"name": "The Verge", "category": "news", "url": "https://www.theverge.com/rss/index.xml"},
 ]
 
 # 2. کانال‌های یوتیوب
@@ -36,8 +39,9 @@ YOUTUBE_CHANNELS = [
     {"name": "Mrwhosetheboss (YouTube)", "channel_id": "UCMiJRAwDNSNzuYeN2uWa0pA"},
 ]
 
-# 3. کانال‌های عمومی تلگرام (آیدی بدون @ را اینجا اضافه کنید)
+# 3. کانال‌های عمومی تلگرام (آیدی بدون @)
 TELEGRAM_CHANNELS = [
+    "technotice",
     "durov",
 ]
 
@@ -61,7 +65,6 @@ def get_candidate_models():
             if not any(w in name.lower() for w in blocked_words):
                 valid.append(name)
 
-    # اولویت با مدل سریع و کم‌ترافیک flash-lite و بعد بقیه مدل‌های flash
     preferred = [
         "gemini-flash-lite-latest",
         "gemini-flash-latest",
@@ -87,6 +90,14 @@ def clean_html(raw_html):
     if "<" not in text:
         return text.strip()
     return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+
+
+def sanitize_telegram_html(text):
+    text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text or "")
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</?p>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"```html\n?|```", "", text, flags=re.IGNORECASE)
+    return text.strip()
 
 
 def extract_rss_image(entry, article_url):
@@ -117,7 +128,7 @@ def extract_rss_image(entry, article_url):
     return ""
 
 
-def fetch_rss_items(feed_info, limit=3):
+def fetch_rss_items(feed_info, limit=2):
     items = []
     try:
         feed = feedparser.parse(feed_info["url"])
@@ -129,6 +140,7 @@ def fetch_rss_items(feed_info, limit=3):
                 continue
             items.append({
                 "source_type": "rss",
+                "category": feed_info.get("category", "news"),
                 "source_name": feed_info["name"],
                 "source_url": link,
                 "title": title,
@@ -167,6 +179,7 @@ def fetch_youtube_items(ch_info, limit=2):
 
             items.append({
                 "source_type": "youtube",
+                "category": "news",
                 "source_name": ch_info["name"],
                 "source_url": link,
                 "title": title,
@@ -205,7 +218,10 @@ def fetch_telegram_items(username, limit=3):
 
             msg_url = date_a.get("href", "").strip()
             text = text_div.get_text("\n", strip=True)
-            if not msg_url or len(text) < 40:
+            # رد کردن تبلیغات یا پست‌های خیلی کوتاه
+            if not msg_url or len(text) < 60:
+                continue
+            if any(ad in text for ad in ("تبلیغ", "فروش سازمانی", "تخفیف ویژه", "شماره تماس", "سفارش آنلاین")):
                 continue
 
             media_type = "none"
@@ -225,6 +241,7 @@ def fetch_telegram_items(username, limit=3):
             first_line = text.split("\n")[0][:120]
             items.append({
                 "source_type": "telegram",
+                "category": "news",
                 "source_name": f"Telegram @{username}",
                 "source_url": msg_url,
                 "title": first_line,
@@ -253,20 +270,34 @@ def get_existing_urls(urls):
 
 
 def translate_with_gemini(item, active_models):
+    mode_instruction = (
+        "این یک مطلب آموزشی/ترفند است؛ مراحلش را خیلی کاربردی، شفاف و قابل اجرا بنویس تا مخاطب واقعاً استفاده کند."
+        if item.get("category") == "tip"
+        else "این یک خبر تکنولوژی است؛ با لحنی صمیمی، زنده و کاملاً انسانی طوری بنویس که انگار یک دوستِ اهل فناوری دارد یک خبر داغ را تعریف می‌کند."
+    )
+
     extra_hint = ""
     if item["source_type"] == "youtube":
-        extra_hint = f"در انتهای متن قبل از هشتگ‌ها، لینک ویدیوی یوتیوب را به شکل <a href=\"{item['source_url']}\">مشاهده ویدیو در یوتیوب</a> اضافه کن."
+        extra_hint = f'قبل از هشتگ‌ها لینک ویدیو را این‌طور بگذار: <a href="{item["source_url"]}">🎬 تماشای ویدیو در یوتیوب</a>'
 
-    prompt = f"""تو سردبیر حرفه‌ای یک کانال تلگرامی فارسی در حوزه تکنولوژی، هوش مصنوعی، موبایل، لپ‌تاپ و سخت‌افزار هستی.
-مطلب زیر را از منبع {item['source_name']} به فارسی بسیار روان، طبیعی و جذاب بازنویسی کن (ترجمه خشک و ماشینی نباشد).
+    prompt = f"""تو ادمین واقعی، خوش‌ذوق و حرفه‌ای یک کانال تلگرامی فارسی در حوزه تکنولوژی، هوش مصنوعی، موبایل، لپ‌تاپ و ترفند هستی.
 
-قوانین خروجی:
-1. خط اول: یک تیتر کوتاه و جذاب داخل تگ <b>تیتر</b> همراه با یک ایموجی مرتبط.
-2. بدنه: ۲ پاراگراف کوتاه یا بولت‌پوینت دقیق و کاربردی (کل خروجی حتماً زیر 780 کاراکتر باشد تا در کپشن عکس/ویدیو جا شود).
-3. فقط از تگ‌های HTML مجاز تلگرام یعنی <b>، <i> و <a> استفاده کن. از علامت‌های مارک‌داون (** یا # برای تیتر) اصلاً استفاده نکن.
-4. {extra_hint}
-5. در خط آخر ۳ هشتگ مرتبط فارسی یا انگلیسی بگذار و هیچ متن اضافه‌ای بیرون از قالب پست ننویس.
+ابتدا کیفیت و جذابیت این مطلب را برای مخاطب ایرانی بسنج:
+- اگر این مطلب تبلیغاتی، سیاسی، قانون محلی یک ایالت آمریکا، گزارش مالی خشک شرکتی یا کم‌ارزش و کسل‌کننده است، فقط و فقط کلمه SKIP بنویس و هیچ چیز دیگری ننویس!
+- اگر واقعاً برای علاقه‌مندان تکنولوژی، موبایل، هوش مصنوعی یا آموزش و ترفند جذاب و به‌دردبخور است، آن را کاملاً از نو و به زبان فارسی صمیمی و انسانی بنویس (ابداً کپی یا ترجمه خشک نباشد!).
 
+{mode_instruction}
+
+قوانین دقیق قالب پست:
+1. خط اول: تیتر کنجکاوکننده و جذاب داخل <b>تیتر</b> همراه با یک ایموجی مرتبط و قوی (🔥، ⚡️، 🚨، 💡، 📱، 🤖).
+2. بدنه: نکات مهم یا مراحل را با بولت‌پوینت‌های کوتاه و ایموجی‌دار (🔸، 🔹، ✅، 📌) و فاصله‌گذاری تمیز بنویس تا راحت و سریع خوانده شود.
+3. مهم‌ترین نکته یا جمع‌بندی جذاب را داخل یک باکس نقل‌قول <blockquote>...</blockquote> بگذار.
+4. کل خروجی حتماً زیر 700 کاراکتر باشد تا با امضای کانال داخل کپشن عکس جا شود.
+5. فقط از تگ‌های HTML مجاز تلگرام یعنی <b>، <i>، <blockquote> و <a> استفاده کن (از ** یا # برای تیتر اصلاً استفاده نکن).
+6. {extra_hint}
+7. نام هیچ کانال دیگری یا آیدی ننویس (امضای کانال خودکار اضافه می‌شود). در خط آخر فقط ۲ تا ۳ هشتگ مرتبط بگذار.
+
+منبع: {item['source_name']}
 عنوان اصلی: {item['title']}
 متن/خلاصه اصلی: {item['summary'][:1600]}
 """
@@ -279,32 +310,31 @@ def translate_with_gemini(item, active_models):
                 url,
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.65},
+                    "generationConfig": {"temperature": 0.78},
                 },
                 timeout=45,
             )
             if resp.status_code == 429:
-                print(f"Model {model_name} hit quota (429), switching to next model...")
+                print(f"Model {model_name} hit quota (429), switching...")
                 if model_name in active_models:
                     active_models.remove(model_name)
                 last_err = f"429 on {model_name}"
                 continue
             if resp.status_code in (500, 502, 503, 504):
-                print(f"Model {model_name} busy ({resp.status_code}), trying next model...")
+                print(f"Model {model_name} busy ({resp.status_code}), trying next...")
                 last_err = f"{resp.status_code} on {model_name}"
                 continue
             if not resp.ok:
-                print(f"Gemini API error ({resp.status_code}) on {model_name}: {resp.text[:250]}")
+                print(f"Gemini error ({resp.status_code}) on {model_name}: {resp.text[:200]}")
                 last_err = f"{resp.status_code} on {model_name}"
                 continue
 
             data = resp.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text)
-            print(f"Translated successfully with {model_name}")
+            text = sanitize_telegram_html(data["candidates"][0]["content"]["parts"][0]["text"])
+            print(f"Processed with {model_name}")
             return text
         except requests.exceptions.Timeout:
-            print(f"Timeout on {model_name}, trying next model...")
+            print(f"Timeout on {model_name}, trying next...")
             last_err = f"Timeout on {model_name}"
         except Exception as e:
             print(f"Error on {model_name}: {e}")
@@ -348,7 +378,7 @@ def main():
 
     buckets = []
     for f in RSS_FEEDS:
-        buckets.append(fetch_rss_items(f, limit=3))
+        buckets.append(fetch_rss_items(f, limit=2))
     for yt in YOUTUBE_CHANNELS:
         buckets.append(fetch_youtube_items(yt, limit=2))
     for tg in TELEGRAM_CHANNELS:
@@ -376,14 +406,20 @@ def main():
             break
 
         try:
+            print(f"Processing [{item['source_name']}]: {item['title'][:60]}...")
+            caption = translate_with_gemini(item, active_models)
+
+            if caption.upper().strip() == "SKIP" or caption.upper().startswith("SKIP"):
+                print(f"Skipped low-relevance item: {item['title'][:60]}")
+                time.sleep(2)
+                continue
+
             if item["source_type"] == "rss":
                 img = extract_rss_image(item["entry"], item["source_url"])
                 if img:
                     item["media_type"] = "photo"
                     item["media_url"] = img
 
-            print(f"Translating [{item['source_name']}]: {item['title'][:60]}...")
-            caption = translate_with_gemini(item, active_models)
             res = send_draft_to_worker(item, caption)
             if res.get("ok") and not res.get("skipped"):
                 sent += 1
