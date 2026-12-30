@@ -3,7 +3,7 @@ name: Fetch Tech News Drafts
 on:
   schedule:
     # هر 1 ساعت یک‌بار خبرهای جدید را چک و برای تایید به پی‌وی می‌فرستد
-    - cron: '0 * * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 jobs:
