@@ -1,14 +1,12 @@
-name: Fetch Tech News Drafts
+name: Fetch News & Media
 
 on:
-  schedule:
-    # هر 1 ساعت یک‌بار خبرهای جدید را چک و برای تایید به پی‌وی می‌فرستد
-    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 jobs:
-  fetch-news:
+  fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -16,15 +14,14 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --quiet requests feedparser beautifulsoup4
 
-      - name: Run News Fetcher
+      - name: Run fetcher
         env:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python fetcher.py
-        
