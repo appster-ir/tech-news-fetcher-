@@ -1,479 +1,412 @@
 import os
 import re
-import time
-from urllib.parse import urljoin
-
-import feedparser
+import json
+import random
+import html
 import requests
+import feedparser
 from bs4 import BeautifulSoup
 
-WORKER_URL = os.environ["WORKER_URL"].strip().rstrip("/")
-INGEST_SECRET = os.environ["INGEST_SECRET"].strip()
-DEFAULT_GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
-
-MAX_DRAFTS_PER_CHANNEL = 3
-MAX_TOTAL_DRAFTS = 8
+WORKER_URL = os.environ.get("WORKER_URL", "").strip().rstrip("/")
+INGEST_SECRET = os.environ.get("INGEST_SECRET", "").strip()
+GLOBAL_GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+}
+API_HEADERS = {
+    "X-Secret-Key": INGEST_SECRET,
+    "Content-Type": "application/json",
 }
 
-STOP_WORDS = {
-    "the", "and", "for", "with", "that", "this", "from", "your", "have", "will", "about",
-    "into", "over", "after", "more", "than", "says", "said", "could", "would", "just",
-    "new", "how", "why", "what", "when", "where", "are", "was", "were", "has", "its", "can",
-}
-
-FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"]
-MODEL_CACHE = {}
+DEFAULT_NICHE = (
+    "تکنولوژی، هوش مصنوعی، موبایل، لپ‌تاپ، سخت‌افزار و ترفندهای کاربردی دیجیتال "
+    "با لحنی صمیمی، زنده، انسانی و جذاب برای مخاطب ایرانی"
+)
 
 
-def load_channels_config():
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
-    is_manual = event_name == "workflow_dispatch"
-    endpoint = f"{WORKER_URL}/fetcher-config" + ("?force=1" if is_manual else "")
-
-    resp = requests.get(
-        endpoint,
-        headers={"X-Secret-Key": INGEST_SECRET},
-        timeout=25,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-
-    if data.get("skip"):
-        print(f"Skipping run per fetch timer: {data.get('reason', 'not due yet')}")
-        return []
-
-    print(
-        f"Config loaded (interval={data.get('fetch_interval_minutes', '?')}m, "
-        f"manual={is_manual})."
-    )
-    return data.get("channels", [])
+def clean_html_text(raw: str) -> str:
+    if not raw:
+        return ""
+    soup = BeautifulSoup(raw, "html.parser")
+    text = soup.get_text(" ", strip=True)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
-def title_keywords(title):
-    words = re.findall(r"[a-zA-Z0-9\u0600-\u06FF]{3,}", (title or "").lower())
-    return {w for w in words if w not in STOP_WORDS}
+def sanitize_tg_html(text: str) -> str:
+    text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text or "")
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</?p>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"```html\n?|```", "", text)
+    return text.strip()
 
 
-def is_similar_topic(new_title, seen_keyword_sets):
-    kw = title_keywords(new_title)
-    if len(kw) < 3:
+def is_similar_title(title: str, recent_titles: list) -> bool:
+    def words(s):
+        return set(re.findall(r"[a-zA-Z0-9\u0600-\u06FF]{3,}", (s or "").lower()))
+
+    w1 = words(title)
+    if len(w1) < 3:
         return False
-    for prev in seen_keyword_sets:
-        if not prev:
+    for old in recent_titles:
+        w2 = words(old)
+        if not w2:
             continue
-        inter = len(kw & prev)
-        union = len(kw | prev)
-        if union > 0 and (inter / union) >= 0.42:
+        overlap = len(w1 & w2) / min(len(w1), len(w2))
+        if overlap >= 0.6:
             return True
     return False
 
 
-def get_candidate_models(api_key):
-    if api_key in MODEL_CACHE:
-        return list(MODEL_CACHE[api_key])
-
+def extract_page_media(url: str, is_music: bool = False):
+    """استخراج تصویر شاخص (og:image) و در صورت موزیک بودن، لینک MP3 صفحه"""
+    image_url = ""
+    mp3_url = ""
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-        resp = requests.get(url, timeout=20)
-        resp.raise_for_status()
-        models = resp.json().get("models", [])
+        r = requests.get(url, headers=HEADERS, timeout=12)
+        if r.status_code != 200:
+            return image_url, mp3_url
+        page = r.text
+        soup = BeautifulSoup(page, "html.parser")
+        og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+        if og_img and og_img.get("content", "").startswith("http"):
+            image_url = og_img["content"].strip()
 
-        blocked = (
-            "image", "tts", "audio", "embedding", "robotics", "computer-use",
-            "deep-research", "veo", "lyria", "transcribe", "nano-banana",
-        )
-        valid = []
-        for m in models:
-            name = m.get("name", "").replace("models/", "")
-            methods = m.get("supportedGenerationMethods", [])
-            if "generateContent" in methods and "gemini" in name.lower():
-                if not any(w in name.lower() for w in blocked):
-                    valid.append(name)
-
-        ordered = [m for m in FALLBACK_MODELS if m in valid]
-        for m in sorted(valid, reverse=True):
-            if m not in ordered and "flash" in m.lower():
-                ordered.append(m)
-        for m in sorted(valid, reverse=True):
-            if m not in ordered:
-                ordered.append(m)
-
-        MODEL_CACHE[api_key] = ordered[:4] if ordered else list(FALLBACK_MODELS)
-    except Exception as e:
-        print(f"Model list warning (using fallback): {e}")
-        MODEL_CACHE[api_key] = list(FALLBACK_MODELS)
-
-    return list(MODEL_CACHE[api_key])
-
-
-def clean_html(raw_html):
-    text = raw_html or ""
-    if "<" not in text:
-        return text.strip()
-    return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
-
-
-def sanitize_telegram_html(text):
-    text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text or "")
-    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"</?p>", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"```html\n?|```", "", text, flags=re.IGNORECASE)
-    return text.strip()
-
-
-def normalize_img_url(img_url, base_url):
-    if not img_url:
-        return ""
-    full = urljoin(base_url, str(img_url).strip())
-    return full if full.startswith(("http://", "https://")) else ""
-
-
-def extract_rss_image(entry, article_url):
-    media_content = entry.get("media_content") or []
-    if media_content and isinstance(media_content, list):
-        u = normalize_img_url(media_content[0].get("url"), article_url)
-        if u:
-            return u
-
-    media_thumb = entry.get("media_thumbnail") or []
-    if media_thumb and isinstance(media_thumb, list):
-        u = normalize_img_url(media_thumb[0].get("url"), article_url)
-        if u:
-            return u
-
-    for enc in entry.get("enclosures", []):
-        if str(enc.get("type", "")).startswith("image") and enc.get("href"):
-            u = normalize_img_url(enc.get("href"), article_url)
-            if u:
-                return u
-
-    try:
-        r = requests.get(article_url, headers=HEADERS, timeout=10)
-        if r.status_code == 200:
-            soup = BeautifulSoup(r.text, "html.parser")
-            og = soup.find("meta", property="og:image")
-            if og and og.get("content"):
-                u = normalize_img_url(og.get("content"), article_url)
-                if u:
-                    return u
-            tw = soup.find("meta", attrs={"name": "twitter:image"})
-            if tw and tw.get("content"):
-                u = normalize_img_url(tw.get("content"), article_url)
-                if u:
-                    return u
+        if is_music:
+            mp3s = re.findall(r"https?://[^\s\"'<>]+?\.mp3(?:\?[^\s\"'<>]*)?", page, flags=re.IGNORECASE)
+            if mp3s:
+                hq = [u for u in mp3s if "320" in u]
+                mp3_url = hq[0] if hq else mp3s[0]
     except Exception:
         pass
-    return ""
+    return image_url, mp3_url
 
 
-def parse_feed_safe(url):
-    resp = requests.get(url, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
-    return feedparser.parse(resp.content)
-
-
-def fetch_rss_items(src, limit=2):
+def fetch_rss_items(src: dict, limit: int = 4) -> list:
     items = []
     try:
-        feed = parse_feed_safe(src["url"])
+        r = requests.get(src["url"], headers=HEADERS, timeout=15)
+        feed = feedparser.parse(r.content)
         for entry in feed.entries[:limit]:
             link = (entry.get("link") or "").strip()
-            title = (entry.get("title") or "").strip()
-            summary = clean_html(entry.get("summary") or entry.get("description") or "")
-            if link and title:
-                items.append({
-                    "source_type": "rss",
-                    "category": src.get("category", "news"),
-                    "source_name": src["name"],
-                    "source_url": link,
-                    "title": title,
-                    "summary": summary,
-                    "entry": entry,
-                    "media_type": "none",
-                    "media_url": "",
-                })
-    except Exception as e:
-        print(f"RSS error ({src.get('name')}): {e}")
-    return items
-
-
-def fetch_youtube_items(src, limit=2):
-    items = []
-    rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={src['url'].strip()}"
-    try:
-        feed = parse_feed_safe(rss_url)
-        for entry in feed.entries[:limit]:
-            link = (entry.get("link") or "").strip()
-            title = (entry.get("title") or "").strip()
-            vid = (entry.get("yt_videoid") or "").strip()
-            summary = clean_html(entry.get("summary") or "")
+            title = clean_html_text(entry.get("title") or "")
+            summary = clean_html_text(entry.get("summary") or entry.get("description") or "")
             if not link or not title:
                 continue
-            thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else ""
+
+            img = ""
+            if entry.get("media_content"):
+                for m in entry.media_content:
+                    if m.get("url", "").startswith("http"):
+                        img = m["url"]
+                        break
+            if not img and entry.get("media_thumbnail"):
+                img = entry.media_thumbnail[0].get("url", "")
+            if not img and entry.get("links"):
+                for lk in entry.links:
+                    if str(lk.get("type", "")).startswith("image/"):
+                        img = lk.get("href", "")
+                        break
+
             items.append({
-                "source_type": "youtube",
-                "category": src.get("category", "news"),
-                "source_name": src["name"],
-                "source_url": link,
+                "url": link,
                 "title": title,
-                "summary": f"{summary}\nلینک ویدیو: {link}",
-                "media_type": "photo" if thumb else "none",
-                "media_url": thumb,
+                "summary": summary[:1600],
+                "source_name": src["name"],
+                "category": src.get("category", "news"),
+                "image": img,
             })
     except Exception as e:
-        print(f"YouTube error ({src.get('name')}): {e}")
+        print(f"[RSS ERR] {src['name']}: {e}")
     return items
 
 
-def fetch_telegram_items(src, limit=3):
+def fetch_youtube_items(src: dict, limit: int = 3) -> list:
     items = []
-    username = (src.get("url") or "").lstrip("@").strip()
-    if not username:
-        return items
+    ch_id = src["url"].strip()
+    feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={ch_id}"
     try:
-        r = requests.get(f"https://t.me/s/{username}", headers=HEADERS, timeout=15)
+        r = requests.get(feed_url, headers=HEADERS, timeout=15)
+        feed = feedparser.parse(r.content)
+        for entry in feed.entries[:limit]:
+            link = (entry.get("link") or "").strip()
+            title = clean_html_text(entry.get("title") or "")
+            summary = clean_html_text(entry.get("summary") or "")
+            vid = entry.get("yt_videoid", "")
+            img = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else ""
+            if not link or not title:
+                continue
+            items.append({
+                "url": link,
+                "title": title,
+                "summary": f"ویدیوی جدید از {src['name']}: {title}\n{summary[:1000]}",
+                "source_name": f"YouTube • {src['name']}",
+                "category": src.get("category", "news"),
+                "image": img,
+            })
+    except Exception as e:
+        print(f"[YT ERR] {src['name']}: {e}")
+    return items
+
+
+def fetch_telegram_items(src: dict, limit: int = 4) -> list:
+    items = []
+    username = src["url"].strip().lstrip("@")
+    url = f"https://t.me/s/{username}"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
         if r.status_code != 200:
             return items
         soup = BeautifulSoup(r.text, "html.parser")
-        for wrap in reversed(soup.select(".tgme_widget_message_wrap")[-8:]):
-            if len(items) >= limit:
-                break
-            date_a = wrap.select_one("a.tgme_widget_message_date")
-            text_div = wrap.select_one(".tgme_widget_message_text")
-            if not date_a or not text_div:
+        wraps = soup.select(".tgme_widget_message_wrap")[-limit:]
+        for w in reversed(wraps):
+            msg_el = w.select_one(".tgme_widget_message")
+            txt_el = w.select_one(".tgme_widget_message_text")
+            if not msg_el or not txt_el:
                 continue
-            msg_url = (date_a.get("href") or "").strip()
-            text = text_div.get_text("\n", strip=True)
-            if not msg_url or len(text) < 60:
+            post_path = msg_el.get("data-post", "")
+            if not post_path:
                 continue
-            if any(ad in text for ad in ("تبلیغ", "فروش سازمانی", "تخفیف ویژه", "شماره تماس", "سفارش آنلاین")):
+            post_url = f"https://t.me/{post_path}"
+            text = txt_el.get_text("\n", strip=True)
+            if len(text) < 40:
                 continue
-            media_type, media_url = "none", ""
-            vtag = wrap.select_one("video[src]")
-            pa = wrap.select_one("a.tgme_widget_message_photo_wrap")
-            if vtag and vtag.get("src"):
-                media_type, media_url = "video", vtag["src"]
-            elif pa and pa.get("style"):
-                m = re.search(r"url\(['\"]?(.*?)['\"]?\)", pa["style"])
+            first_line = text.split("\n")[0][:120]
+            img = ""
+            photo_el = w.select_one(".tgme_widget_message_photo_wrap")
+            if photo_el and photo_el.get("style"):
+                m = re.search(r"url\(['\"]?(https?://[^'\")]+)['\"]?\)", photo_el["style"])
                 if m:
-                    media_type, media_url = "photo", m.group(1)
+                    img = m.group(1)
             items.append({
-                "source_type": "telegram",
+                "url": post_url,
+                "title": first_line,
+                "summary": text[:1600],
+                "source_name": f"Telegram • {src['name']}",
                 "category": src.get("category", "news"),
-                "source_name": f"Telegram @{username}",
-                "source_url": msg_url,
-                "title": text.split("\n")[0][:120],
-                "summary": text,
-                "media_type": media_type,
-                "media_url": media_url,
+                "image": img,
             })
     except Exception as e:
-        print(f"Telegram error (@{username}): {e}")
+        print(f"[TG ERR] {src['name']}: {e}")
     return items
 
 
-def get_existing_urls(urls, channel_id):
-    existing = set()
-    for i in range(0, len(urls), 40):
+def call_gemini(prompt: str, api_key: str, temperature: float = 0.8) -> str:
+    key = (api_key or "").strip() or GLOBAL_GEMINI_KEY
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY تنظیم نشده است")
+
+    models = ["gemini-flash-lite-latest", "gemini-flash-latest"]
+    last_err = "Gemini error"
+    for model in models:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
         resp = requests.post(
+            endpoint,
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": temperature},
+            },
+            timeout=30,
+        )
+        data = resp.json()
+        if resp.status_code == 200:
+            cands = data.get("candidates") or []
+            if cands:
+                parts = cands[0].get("content", {}).get("parts", [])
+                if parts and parts[0].get("text"):
+                    return sanitize_tg_html(parts[0]["text"])
+        last_err = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
+    raise RuntimeError(last_err)
+
+
+def build_caption(item: dict, channel: dict):
+    ch_type = channel.get("ch_type", "news")
+    niche = channel.get("niche_prompt") or DEFAULT_NICHE
+    api_key = channel.get("gemini_api_key") or GLOBAL_GEMINI_KEY
+
+    if ch_type == "music":
+        prompt = f"""تو ادمین حرفه‌ای یک کانال موزیک تلگرام با سبک «{niche}» هستی.
+اطلاعات آهنگ جدید:
+عنوان: {item['title']}
+توضیح: {item['summary'][:600]}
+
+خروجی را فقط به صورت یک JSON معتبر برگردان:
+{{"artist":"English Artist Name","title":"English Song Name","caption":"کپشن کوتاه و شیک فارسی زیر 350 کاراکتر با HTML تلگرام (<b>، <i>، <blockquote>) و ۲ هشتگ، بدون آیدی کانال"}}"""
+        try:
+            raw = call_gemini(prompt, api_key, 0.7)
+            m = re.search(r"\{[\s\S]*\}", raw)
+            if m:
+                parsed = json.loads(m.group(0))
+                return (
+                    sanitize_tg_html(parsed.get("caption", "")),
+                    parsed.get("artist", "").strip(),
+                    parsed.get("title", "").strip(),
+                    True,
+                )
+        except Exception as e:
+            print(f"[AI MUSIC FALLBACK] {e}")
+        fallback = f"🎵 <b>{html.escape(item['title'])}</b>\n\n{html.escape(item['summary'][:250])}"
+        return fallback, "", item["title"][:60], False
+
+    style_hint = "معرفی سینمایی جذاب بدون اسپویل" if ch_type == "movie" else "خبر یا ترفند کوتاه، صمیمی و انسانی"
+    prompt = f"""تو ادمین واقعی و خوش‌ذوق یک کانال تلگرامی فارسی با موضوع و لحن زیر هستی:
+«{niche}»
+
+مطلب زیر را به شکل یک {style_hint} بنویس:
+- خط اول: تیتر کنجکاوکننده داخل <b>...</b> با یک ایموجی مرتبط.
+- بدنه: نکات کلیدی کوتاه و خواندنی + جمع‌بندی مهم داخل <blockquote>...</blockquote>.
+- زیر 700 کاراکتر، فقط تگ‌های <b>، <i>، <blockquote> و <a>، بدون آیدی کانال و در پایان ۳ هشتگ فارسی.
+
+عنوان منبع: {item['title']}
+متن منبع: {item['summary'][:1400]}"""
+
+    try:
+        cap = call_gemini(prompt, api_key, 0.85)
+        return cap, "", "", True
+    except Exception as e:
+        print(f"[AI FALLBACK] {e}")
+        fallback = f"<b>{html.escape(item['title'])}</b>\n\n{html.escape(item['summary'][:450])}"
+        return fallback, "", "", False
+
+
+def check_existing_urls(urls: list, channel_id: str) -> set:
+    if not urls:
+        return set()
+    try:
+        r = requests.post(
             f"{WORKER_URL}/check-urls",
-            headers={"X-Secret-Key": INGEST_SECRET},
-            json={"urls": urls[i:i + 40], "channel_id": channel_id},
+            headers=API_HEADERS,
+            json={"urls": urls, "channel_id": channel_id},
             timeout=20,
         )
-        resp.raise_for_status()
-        existing.update(resp.json().get("existing", []))
-    return existing
+        if r.status_code == 200:
+            return set(r.json().get("existing", []))
+    except Exception as e:
+        print(f"[CHECK-URLS ERR] {e}")
+    return set()
 
 
-def translate_with_gemini(item, niche_prompt, api_key, active_models):
-    mode_hint = (
-        "این یک مطلب آموزشی/ترفند است؛ مراحلش را خیلی کاربردی، شفاف و قابل اجرا بنویس."
-        if item.get("category") == "tip"
-        else "این یک خبر/مقاله است؛ با لحنی صمیمی، زنده و کاملاً انسانی بازنویسی کن."
-    )
-    yt_hint = (
-        f'قبل از هشتگ‌ها لینک ویدیو را بگذار: <a href="{item["source_url"]}">🎬 تماشای ویدیو در یوتیوب</a>'
-        if item["source_type"] == "youtube"
-        else ""
-    )
-
-    prompt = f"""تو ادمین واقعی و خوش‌ذوق یک کانال تلگرامی فارسی با موضوع و لحن زیر هستی:
-«{niche_prompt}»
-
-ابتدا ارتباط و جذابیت این مطلب را برای مخاطب همین کانال بسنج:
-- اگر تبلیغاتی، بی‌ربط به موضوع کانال، قانون محلی، یا کم‌ارزش است، فقط کلمه SKIP بنویس و هیچ چیز دیگری ننویس.
-- در غیر این صورت آن را به فارسی طبیعی، جذاب و انسانی از نو بنویس.
-{mode_hint}
-قوانین:
-1. خط اول: تیتر کنجکاوکننده داخل <b>تیتر</b> با یک ایموجی قوی و مرتبط.
-2. بدنه: بولت‌پوینت‌های کوتاه ایموجی‌دار (🔸، 🔹، ✅) و نکته کلیدی داخل <blockquote>...</blockquote>.
-3. کل متن حتماً زیر 700 کاراکتر باشد. فقط تگ‌های <b>، <i>، <blockquote> و <a> مجازند (بدون ** یا #).
-4. {yt_hint}
-5. آیدی هیچ کانالی ننویس؛ در خط آخر ۲ تا ۳ هشتگ مرتبط با موضوع کانال بگذار.
-
-منبع: {item['source_name']}
-عنوان: {item['title']}
-خلاصه: {item['summary'][:1600]}"""
-
-    last_err = "no models available"
-    for model_name in list(active_models):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-        try:
-            resp = requests.post(
-                url,
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.78},
-                },
-                timeout=45,
-            )
-            if resp.status_code == 429:
-                if model_name in active_models:
-                    active_models.remove(model_name)
-                last_err = f"429 quota on {model_name}"
-                continue
-            if not resp.ok:
-                last_err = f"HTTP {resp.status_code} on {model_name}"
-                continue
-
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                last_err = f"empty candidates on {model_name}"
-                continue
-            parts = candidates[0].get("content", {}).get("parts") or []
-            text_out = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-            if not text_out:
-                last_err = f"empty text on {model_name}"
-                continue
-            return sanitize_telegram_html(text_out)
-        except Exception as e:
-            last_err = str(e)
-
-    raise RuntimeError(f"All Gemini models failed: {last_err}")
-
-
-def send_draft_to_worker(item, caption, channel_id):
-    resp = requests.post(
-        f"{WORKER_URL}/ingest",
-        headers={"X-Secret-Key": INGEST_SECRET},
-        json={
-            "channel_id": channel_id,
-            "source_url": item["source_url"],
-            "source_name": item["source_name"],
-            "original_title": item["title"],
-            "original_summary": item["summary"][:2000],
-            "caption": caption,
-            "media_type": item["media_type"],
-            "media_url": item["media_url"],
-        },
-        timeout=25,
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-
-def interleave_buckets(buckets):
-    out = []
-    mx = max((len(b) for b in buckets), default=0)
-    for i in range(mx):
-        for b in buckets:
-            if i < len(b):
-                out.append(b[i])
-    return out
+def send_to_ingest(payload: dict) -> bool:
+    try:
+        r = requests.post(
+            f"{WORKER_URL}/ingest",
+            headers=API_HEADERS,
+            json=payload,
+            timeout=30,
+        )
+        data = r.json()
+        if r.status_code == 200 and data.get("ok"):
+            if data.get("skipped"):
+                print(f"  [SKIPPED] {payload.get('original_title', '')[:60]}")
+                return False
+            print(f"  [OK] #{data.get('id')} -> {data.get('channel')} ({data.get('status')})")
+            return True
+        print(f"  [INGEST ERR] {r.status_code}: {data}")
+    except Exception as e:
+        print(f"  [INGEST EXC] {e}")
+    return False
 
 
 def main():
-    channels = load_channels_config()
-    if not channels:
-        print("No channels to process in this run.")
+    if not WORKER_URL or not INGEST_SECRET:
+        raise SystemExit("WORKER_URL یا INGEST_SECRET در GitHub Secrets تنظیم نشده است.")
+
+    # پارامتر force=1 ضروری است چون کلودفلر قبل از بیدار کردن گیت‌هاب زمان آخرین اجرا را ثبت کرده است
+    cfg_resp = requests.get(f"{WORKER_URL}/fetcher-config?force=1", headers=API_HEADERS, timeout=25)
+    if cfg_resp.status_code != 200:
+        raise SystemExit(f"خطا در دریافت تنظیمات از کلودفلر: {cfg_resp.status_code} - {cfg_resp.text}")
+
+    cfg = cfg_resp.json()
+    if cfg.get("skip"):
+        print(f"Skipped by worker: {cfg.get('reason')}")
         return
 
-    print(f"Loaded {len(channels)} active channel(s) with sources.")
-    total_sent = 0
+    max_per_channel = max(1, int(cfg.get("max_drafts_per_channel", 1)))
+    channels = cfg.get("channels", [])
+    print(f"Loaded {len(channels)} active channel(s) | max_drafts_per_channel={max_per_channel}")
 
     for ch in channels:
-        if total_sent >= MAX_TOTAL_DRAFTS:
-            break
+        ch_id = ch["chat_id"]
+        ch_type = ch.get("ch_type", "news")
+        sources = list(ch.get("sources", []))
+        recent_titles = list(ch.get("recent_titles", []))
+        if not sources:
+            continue
 
-        chat_id = ch["chat_id"]
-        title = ch["title"]
-        niche = ch["niche_prompt"]
-        api_key = (ch.get("gemini_api_key") or "").strip() or DEFAULT_GEMINI_API_KEY
-        sources = ch.get("sources") or []
-        seen_kw = [title_keywords(t) for t in (ch.get("recent_titles") or []) if t]
+        # چرخش تصادفی منابع تا هر بار فقط از یک سایت تکراری خبر نیاورد
+        random.shuffle(sources)
+        print(f"\n=== Channel: {ch['title']} ({ch_id}) [{ch_type}] | {len(sources)} sources ===")
 
-        print(f"\n=== Processing channel: {title} ({len(sources)} sources) ===")
-        active_models = get_candidate_models(api_key)
-
-        buckets = []
-        for s in sources:
-            stype = (s.get("type") or "").lower()
+        candidates = []
+        for src in sources:
+            stype = src.get("type", "rss")
             if stype == "rss":
-                buckets.append(fetch_rss_items(s, limit=2))
+                candidates.extend(fetch_rss_items(src, limit=3))
             elif stype == "youtube":
-                buckets.append(fetch_youtube_items(s, limit=2))
+                candidates.extend(fetch_youtube_items(src, limit=2))
             elif stype == "telegram":
-                buckets.append(fetch_telegram_items(s, limit=3))
+                candidates.extend(fetch_telegram_items(src, limit=3))
+            if len(candidates) >= max_per_channel * 8:
+                break
 
-        candidates = interleave_buckets(buckets)
         if not candidates:
-            print(f"[{title}] No candidates fetched.")
+            print("  No items fetched.")
             continue
 
-        try:
-            existing_urls = get_existing_urls(list({c["source_url"] for c in candidates}), chat_id)
-        except Exception as e:
-            print(f"[{title}] Failed checking URLs: {e}")
-            continue
+        existing = check_existing_urls([c["url"] for c in candidates], ch_id)
+        sent_count = 0
 
-        fresh = [c for c in candidates if c["source_url"] not in existing_urls]
-        print(f"[{title}] Candidates: {len(candidates)} | New: {len(fresh)}")
-
-        ch_sent, ch_errors = 0, 0
-        for item in fresh:
-            if ch_sent >= MAX_DRAFTS_PER_CHANNEL or total_sent >= MAX_TOTAL_DRAFTS:
+        for item in candidates:
+            if sent_count >= max_per_channel:
                 break
-            if not active_models or ch_errors >= 3:
-                break
-            if is_similar_topic(item["title"], seen_kw):
-                print(f"Skipped duplicate topic: {item['title'][:55]}")
+            if item["url"] in existing:
+                continue
+            if is_similar_title(item["title"], recent_titles):
                 continue
 
-            try:
-                caption = translate_with_gemini(item, niche, api_key, active_models)
-                if caption.upper().strip().startswith("SKIP"):
-                    print(f"Skipped low-relevance: {item['title'][:55]}")
-                    time.sleep(2)
-                    continue
+            img_url = item.get("image", "")
+            mp3_url = ""
+            if not img_url or ch_type == "music":
+                page_img, page_mp3 = extract_page_media(item["url"], is_music=(ch_type == "music"))
+                if not img_url:
+                    img_url = page_img
+                mp3_url = page_mp3
 
-                if item["source_type"] == "rss":
-                    img = extract_rss_image(item["entry"], item["source_url"])
-                    if img:
-                        item["media_type"], item["media_url"] = "photo", img
+            caption, artist, track_title, used_ai = build_caption(item, ch)
+            src_label = item["source_name"] if used_ai else f"{item['source_name']} (⚠️ بدون AI)"
 
-                res = send_draft_to_worker(item, caption, chat_id)
-                if res.get("ok") and not res.get("skipped"):
-                    ch_sent += 1
-                    total_sent += 1
-                    ch_errors = 0
-                    seen_kw.append(title_keywords(item["title"]))
-                    print(f"[{title}] Sent #{res.get('id')} ({res.get('status')}) [{ch_sent}/{MAX_DRAFTS_PER_CHANNEL}]")
-                    time.sleep(3)
-            except Exception as e:
-                ch_errors += 1
-                print(f"[{title}] Error ({item['source_url']}): {e}")
+            media_type = "none"
+            media_url = ""
+            cover_media_url = ""
 
-    print(f"\nRun finished. Total drafts sent across all channels: {total_sent}")
+            if ch_type == "music" and mp3_url:
+                media_type = "audio"
+                media_url = mp3_url
+                cover_media_url = img_url
+            elif img_url:
+                media_type = "photo"
+                media_url = img_url
+
+            payload = {
+                "channel_id": ch_id,
+                "source_url": item["url"],
+                "source_name": src_label,
+                "original_title": item["title"],
+                "original_summary": item["summary"],
+                "caption": caption,
+                "media_type": media_type,
+                "media_url": media_url,
+                "cover_media_url": cover_media_url,
+                "audio_artist": artist,
+                "audio_title": track_title,
+            }
+
+            if send_to_ingest(payload):
+                sent_count += 1
+                recent_titles.append(item["title"])
+                existing.add(item["url"])
+
+        print(f"=== Done {ch['title']}: {sent_count}/{max_per_channel} sent ===")
 
 
 if __name__ == "__main__":
