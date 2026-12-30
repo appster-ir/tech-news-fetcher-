@@ -42,13 +42,17 @@ TELEGRAM_CHANNELS = [
 ]
 
 
-def get_active_gemini_model():
+def get_candidate_models():
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
     resp = requests.get(url, timeout=20)
     resp.raise_for_status()
     models = resp.json().get("models", [])
 
-    blocked_words = ("image", "tts", "audio", "embedding", "robotics", "computer-use", "deep-research", "veo", "lyria")
+    blocked_words = (
+        "image", "tts", "audio", "embedding", "robotics",
+        "computer-use", "deep-research", "veo", "lyria",
+        "transcribe", "nano-banana",
+    )
     valid = []
     for m in models:
         name = m.get("name", "").replace("models/", "")
@@ -57,27 +61,25 @@ def get_active_gemini_model():
             if not any(w in name.lower() for w in blocked_words):
                 valid.append(name)
 
-    valid.sort(reverse=True)
-    print("Available Gemini models:", valid[:10])
-    if not valid:
-        raise RuntimeError("No active Gemini text model found for this API key.")
+    # اولویت با مدل سریع و کم‌ترافیک flash-lite و بعد بقیه مدل‌های flash
+    preferred = [
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+        "gemini-omni-1.2-flash",
+        "gemini-omni-1.1-flash",
+    ]
+    ordered = [m for m in preferred if m in valid]
+    for m in sorted(valid, reverse=True):
+        if m not in ordered and "flash" in m:
+            ordered.append(m)
+    for m in sorted(valid, reverse=True):
+        if m not in ordered:
+            ordered.append(m)
 
-    if "gemini-flash-latest" in valid:
-        return "gemini-flash-latest"
-
-    flash_stable = [n for n in valid if "flash" in n and "lite" not in n and "preview" not in n and "exp" not in n]
-    if flash_stable:
-        return flash_stable[0]
-
-    flash_any = [n for n in valid if "flash" in n and "lite" not in n]
-    if flash_any:
-        return flash_any[0]
-
-    flash_lite = [n for n in valid if "flash" in n]
-    if flash_lite:
-        return flash_lite[0]
-
-    return valid[0]
+    print("Candidate Gemini models:", ordered[:6])
+    if not ordered:
+        raise RuntimeError("No active Gemini text model found.")
+    return ordered[:4]
 
 
 def clean_html(raw_html):
@@ -250,7 +252,7 @@ def get_existing_urls(urls):
     return existing
 
 
-def translate_with_gemini(item, model_name):
+def translate_with_gemini(item, active_models):
     extra_hint = ""
     if item["source_type"] == "youtube":
         extra_hint = f"در انتهای متن قبل از هشتگ‌ها، لینک ویدیوی یوتیوب را به شکل <a href=\"{item['source_url']}\">مشاهده ویدیو در یوتیوب</a> اضافه کن."
@@ -266,25 +268,49 @@ def translate_with_gemini(item, model_name):
 5. در خط آخر ۳ هشتگ مرتبط فارسی یا انگلیسی بگذار و هیچ متن اضافه‌ای بیرون از قالب پست ننویس.
 
 عنوان اصلی: {item['title']}
-متن/خلاصه اصلی: {item['summary'][:1800]}
+متن/خلاصه اصلی: {item['summary'][:1600]}
 """
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-    resp = requests.post(
-        url,
-        json={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.65},
-        },
-        timeout=30,
-    )
-    if not resp.ok:
-        print(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
-        resp.raise_for_status()
-    data = resp.json()
-    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text)
-    return text
+    last_err = None
+    for model_name in list(active_models):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        try:
+            resp = requests.post(
+                url,
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.65},
+                },
+                timeout=45,
+            )
+            if resp.status_code == 429:
+                print(f"Model {model_name} hit quota (429), switching to next model...")
+                if model_name in active_models:
+                    active_models.remove(model_name)
+                last_err = f"429 on {model_name}"
+                continue
+            if resp.status_code in (500, 502, 503, 504):
+                print(f"Model {model_name} busy ({resp.status_code}), trying next model...")
+                last_err = f"{resp.status_code} on {model_name}"
+                continue
+            if not resp.ok:
+                print(f"Gemini API error ({resp.status_code}) on {model_name}: {resp.text[:250]}")
+                last_err = f"{resp.status_code} on {model_name}"
+                continue
+
+            data = resp.json()
+            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            text = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", text)
+            print(f"Translated successfully with {model_name}")
+            return text
+        except requests.exceptions.Timeout:
+            print(f"Timeout on {model_name}, trying next model...")
+            last_err = f"Timeout on {model_name}"
+        except Exception as e:
+            print(f"Error on {model_name}: {e}")
+            last_err = str(e)
+
+    raise RuntimeError(f"All models failed: {last_err}")
 
 
 def send_draft_to_worker(item, caption):
@@ -318,17 +344,13 @@ def interleave_buckets(buckets):
 
 
 def main():
-    model_name = get_active_gemini_model()
-    print(f"Using Gemini model: {model_name}")
+    active_models = get_candidate_models()
 
     buckets = []
-
     for f in RSS_FEEDS:
         buckets.append(fetch_rss_items(f, limit=3))
-
     for yt in YOUTUBE_CHANNELS:
         buckets.append(fetch_youtube_items(yt, limit=2))
-
     for tg in TELEGRAM_CHANNELS:
         buckets.append(fetch_telegram_items(tg, limit=3))
 
@@ -344,8 +366,13 @@ def main():
     print(f"Fetched {len(candidates)} items, {len(fresh_items)} are new.")
 
     sent = 0
+    consecutive_errors = 0
+
     for item in fresh_items:
         if sent >= MAX_DRAFTS_PER_RUN:
+            break
+        if not active_models or consecutive_errors >= 4:
+            print("Stopping early due to API limits/errors.")
             break
 
         try:
@@ -356,13 +383,15 @@ def main():
                     item["media_url"] = img
 
             print(f"Translating [{item['source_name']}]: {item['title'][:60]}...")
-            caption = translate_with_gemini(item, model_name)
+            caption = translate_with_gemini(item, active_models)
             res = send_draft_to_worker(item, caption)
             if res.get("ok") and not res.get("skipped"):
                 sent += 1
+                consecutive_errors = 0
                 print(f"Draft #{res.get('id')} sent to admin PV! ({sent}/{MAX_DRAFTS_PER_RUN})")
-                time.sleep(3)
+                time.sleep(5)
         except Exception as e:
+            consecutive_errors += 1
             print(f"Error handling {item['source_url']}: {e}")
 
     print(f"Run finished. Total drafts sent: {sent}")
